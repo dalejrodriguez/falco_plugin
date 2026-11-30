@@ -199,6 +199,22 @@ pub fn default_zone_syscalls() -> Vec<u32> {
     .collect()
 }
 
+/// The syscall set we ask zones for in mirror mode: our default set (which includes
+/// process exit; Falco's map never holds tracepoints) plus whatever was read from
+/// Falco's map, or the default set alone if the map could not be read.
+///
+/// The mirrored set is never sent on its own. `read_enabled_syscalls` reads Falco's map,
+/// which is indexed by native syscall number, as `ppm_sc` codes
+/// (edera-dev/falco_plugin#165), so on its own it would usually lack execve, clone and
+/// openat, and zones would stop reporting new processes and opened files.
+pub fn mirror_mode_syscalls(mirrored: Option<HashSet<u32>>) -> Vec<u32> {
+    let mut set: HashSet<u32> = default_zone_syscalls().into_iter().collect();
+    set.extend(mirrored.unwrap_or_default());
+    let mut set: Vec<u32> = set.into_iter().collect();
+    set.sort_unstable();
+    set
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +234,24 @@ mod tests {
             assert!(set.contains(&(code as u32)), "{code:?} missing");
         }
         assert_eq!(set.len(), 81);
+    }
+
+    #[test]
+    fn mirror_mode_always_includes_the_default_set() {
+        let default: HashSet<u32> = default_zone_syscalls().into_iter().collect();
+
+        // Map unreadable: the default set.
+        let set: HashSet<u32> = mirror_mode_syscalls(None).into_iter().collect();
+        assert_eq!(set, default);
+
+        // Native x86_64 numbers for execve, clone and openat, read as ppm_sc codes
+        // (edera-dev/falco_plugin#165): the default set must still be there.
+        let mirrored = HashSet::from([59, 56, 257]);
+        let set: HashSet<u32> = mirror_mode_syscalls(Some(mirrored.clone()))
+            .into_iter()
+            .collect();
+        assert!(set.is_superset(&default));
+        assert!(set.is_superset(&mirrored));
+        assert_eq!(set.len(), default.union(&mirrored).count());
     }
 }

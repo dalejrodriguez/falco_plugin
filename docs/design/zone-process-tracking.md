@@ -49,8 +49,9 @@ would mislabel reused PIDs.
 
 The plugin now sends an explicit set instead of an empty request (empty means
 "zone default"): the zone default set plus `PPM_SC_SCHED_PROCESS_EXIT`. In
-mirror mode it adds process exit to the set read from Falco, and if that map
-can't be read it falls back to the same explicit set. The
+mirror mode it sends that same set plus whatever it reads from Falco's map, or
+the set alone if the map can't be read (see "Not changed" for why the mirrored
+set is never sent on its own). The
 copy matches protect `crates/zone/src/kernel_events.rs` in v1.13.1, v1.13.2 and
 v1.13.4. This works with zones already deployed, without a protect release.
 
@@ -104,11 +105,13 @@ under load, and the table held at 27 entries.
   `mirror_host_syscalls: true` (the repo's Helm example,
   `examples/falco-helm-values.yaml`), the plugin reads Falco's
   `interesting_syscalls_table_64bit` map as libscap `ppm_sc` codes. That map is
-  indexed by the kernel's syscall number, so zones get the wrong set. Fixing it
-  needs the syscall-number to `ppm_sc` table. This change only makes sure mirror
-  mode, and its fallback when the map can't be read, also ask for process exit.
-  Falco's map never holds tracepoints, so mirror mode would otherwise reintroduce
-  the unbounded thread table.
+  indexed by the kernel's syscall number, so the mirrored set is the wrong set,
+  usually without execve, clone or openat. Fixing it needs the syscall-number
+  to `ppm_sc` table. Change 4 makes released daemons read the set the plugin
+  sends, so sending the mirrored set alone would stop zones from reporting new
+  processes and opened files. Until #165 is fixed, mirror mode sends the default
+  set (with process exit) plus the mirrored set: the misnumbered codes only add
+  events Falco doesn't need.
 - **`evt.category` and `evt.count.error.memory`** still show the zone's wrong
   string until zones send correct categories (protect fix below).
 - **Lost exit events** (ring-buffer drops) still leave entries behind. libsinsp
