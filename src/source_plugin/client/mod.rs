@@ -212,7 +212,11 @@ impl Client {
             }
             Some(enabled_syscalls::mirror_mode_syscalls(res))
         } else {
-            Some(enabled_syscalls::default_zone_syscalls())
+            // Send no list: zones then use their own default set. Sending a list makes some
+            // zones stop reporting events (seen on Protect 1.13.5; see
+            // docs/design/zone-process-tracking.md), and zones without process exit in their
+            // default set are covered by the thread table's idle purge.
+            None
         };
 
         // Get the stored client and sender
@@ -247,14 +251,13 @@ impl Client {
         Ok(())
     }
 
-    /// Daemons up to Protect v1.13.x read the syscall set only from the top-level
-    /// `enabled_syscalls` field; newer daemons read `source`. Send both, or released
-    /// daemons see an empty set and zones fall back to their default.
+    /// The request that opens a zone's kernel event stream. An empty `syscalls` asks the zone
+    /// for its default set. Daemons up to Protect v1.13.x ignore `source` and always use the
+    /// zone's default set.
     fn syscall_stream_request(zone_id: &str, syscalls: Vec<u32>) -> MonitorZoneKernelEventRequest {
         MonitorZoneKernelEventRequest {
             zone_id: zone_id.to_string(),
             request: Some(zk_req::Request::Update(ZoneKernelEventStreamUpdate {
-                enabled_syscalls: syscalls.clone(),
                 source: Some(zone_kernel_event_stream_update::Source::Syscalls(
                     ZoneKernelSyscallSource {
                         enabled_syscalls: syscalls,
@@ -374,27 +377,53 @@ mod tests {
     use super::*;
     use prost::Message;
 
-    /// The update message as Protect v1.13.x daemons decode it.
+    /// The update message as Protect v1.13.x daemons decode it: only the old top-level
+    /// `enabled_syscalls` field (tag 2). An empty list there means "use the zone's default".
     #[derive(Clone, PartialEq, ::prost::Message)]
     struct LegacyUpdate {
         #[prost(uint32, repeated, tag = "2")]
         enabled_syscalls: Vec<u32>,
     }
 
-    #[test]
-    fn released_daemons_read_the_requested_syscalls() {
-        let syscalls = enabled_syscalls::default_zone_syscalls();
-        let request = Client::syscall_stream_request("zone", syscalls.clone());
+    fn update_of(request: MonitorZoneKernelEventRequest) -> ZoneKernelEventStreamUpdate {
         let Some(zk_req::Request::Update(update)) = request.request else {
             panic!("expected an update request");
         };
-        let legacy = LegacyUpdate::decode(update.encode_to_vec().as_slice()).unwrap();
-        assert_eq!(legacy.enabled_syscalls, syscalls);
+        update
+    }
+
+    // Released daemons must see no list, so zones keep their default set: on Protect 1.13.5
+    // a zone given any list stops reporting events.
+    #[test]
+    fn released_daemons_see_no_syscall_list() {
+        for syscalls in [Vec::new(), enabled_syscalls::default_zone_syscalls()] {
+            let update = update_of(Client::syscall_stream_request("zone", syscalls));
+            let legacy = LegacyUpdate::decode(update.encode_to_vec().as_slice()).unwrap();
+            assert!(legacy.enabled_syscalls.is_empty());
+        }
+    }
+
+    // Newer daemons read `source`: an empty list there asks for the zone's default set, and
+    // mirror mode's list is passed through unchanged.
+    #[test]
+    fn newer_daemons_get_the_list_in_source() {
+        let update = update_of(Client::syscall_stream_request("zone", Vec::new()));
         assert_eq!(
             update.source,
             Some(zone_kernel_event_stream_update::Source::Syscalls(
                 ZoneKernelSyscallSource {
-                    enabled_syscalls: syscalls
+                    enabled_syscalls: Vec::new()
+                }
+            ))
+        );
+
+        let mirrored = enabled_syscalls::mirror_mode_syscalls(None);
+        let update = update_of(Client::syscall_stream_request("zone", mirrored.clone()));
+        assert_eq!(
+            update.source,
+            Some(zone_kernel_event_stream_update::Source::Syscalls(
+                ZoneKernelSyscallSource {
+                    enabled_syscalls: mirrored
                 }
             ))
         );
