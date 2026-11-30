@@ -89,6 +89,9 @@ pub struct EderaPlugin {
 #[serde(crate = "falco_plugin::serde")]
 pub struct EderaPluginConfig {
     pub mirror_host_syscalls: Option<bool>,
+    /// In zones that never report process exits, drop threads with no events for this many
+    /// seconds, so the thread table can't grow without bound. 0 turns this off. Default 600.
+    pub idle_thread_timeout_secs: Option<u64>,
 }
 
 impl Plugin for EderaPlugin {
@@ -104,7 +107,11 @@ impl Plugin for EderaPlugin {
             anyhow::bail!("Did not get tables input");
         };
         Ok(EderaPlugin {
-            threadstate: threadstate::ThreadState::default(),
+            threadstate: threadstate::ThreadState::with_idle_thread_timeout(
+                config
+                    .idle_thread_timeout_secs
+                    .unwrap_or(threadstate::DEFAULT_IDLE_THREAD_TIMEOUT_SECS),
+            ),
             resub_tx: None,
             config,
         })

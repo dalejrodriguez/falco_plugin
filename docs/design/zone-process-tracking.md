@@ -40,37 +40,39 @@ first parameter is the return value, so the result is the same. The plugin is
 built without libscap's event table (`default-features = false`), so it can't
 check the bits itself, and the zone's string can't be trusted.
 
-### 2. Zones send process exits
+### 2. Threads leave the table without process exits
 
 With the return-value fix, every new process is added. A thread leaves the
-table only on a process-exit event, and the zone's default syscall set has
-none. So the table would grow for as long as Falco runs, and stale entries
-would mislabel reused PIDs.
+table on a process-exit event, and the zone default syscall set up to Protect
+v1.13.x has none. So the table would grow for as long as Falco runs (about 850
+threads a minute under load on a 1.13.1 worker), and stale entries would
+mislabel reused PIDs.
 
-The plugin now sends an explicit set instead of an empty request (empty means
-"zone default"): the zone default set plus `PPM_SC_SCHED_PROCESS_EXIT`. In
-mirror mode it sends that same set plus whatever it reads from Falco's map, or
-the set alone if the map can't be read (see "Not changed" for why the mirrored
-set is never sent on its own). The
-copy matches protect `crates/zone/src/kernel_events.rs` in v1.13.1, v1.13.2 and
-v1.13.4. This works with zones already deployed, without a protect release.
+An earlier version of this PR asked zones for an explicit set with process exit
+(change 4, now reverted). On Protect 1.13.5 a zone given any explicit set stops
+reporting events (see change 4), so the plugin no longer sends one. Instead:
 
-Trade-off: the plugin now carries a copy of the zone's default set, and the
-copy can drift. Before, the plugin asked for "the default", so Falco users got
-whatever protect's default said. From now on, if a future zone default adds or
-removes events, Falco users won't see that change until someone updates the
-plugin's copy. A unit test fences only the process-lifecycle events in the set,
-not the full list.
-
-Plan to remove the copy:
-
-1. protect adds `PPM_SC_SCHED_PROCESS_EXIT` to the zone default set
-   ([edera-dev/protect#5079](https://github.com/edera-dev/protect/pull/5079)).
-2. Once every supported zone version includes it, the plugin goes back to
-   sending an empty request ("zone default") and drops its copy.
-
-Until then, whoever changes protect's zone default should update
-`default_zone_syscalls()` in `src/source_plugin/client/enabled_syscalls.rs`.
+- [edera-dev/protect#5079](https://github.com/edera-dev/protect/pull/5079) adds
+  `PPM_SC_SCHED_PROCESS_EXIT` to the zone default set, so new zones report
+  exits without the plugin asking.
+- Until every supported zone does, the thread table has an **idle purge**
+  (`ZoneInfo::note_activity`, `purge_idle_threads`), as suggested in review:
+  - It only runs in a zone that has never sent a process exit. The first exit
+    turns it off for that zone, and exits do the cleanup from then on.
+  - Once a minute of zone time, it takes out threads with no events for
+    `idle_thread_timeout_secs` (plugin config, default 600, 0 = off).
+  - Threads are **parked, not forgotten**. A parked thread that sends an
+    event is put back before the event is processed, with its exe, fds and
+    parent, and so are its parked parents and process leader. A process that
+    is alive but quiet for longer than the timeout keeps its context, and its
+    later file opens and connections still match rules.
+  - A thread is never parked while anything related is active: a thread of
+    the same process (idle main thread, busy workers), a child (a shell
+    waiting on a busy command), or any descendant.
+  - At most 8,192 threads stay parked per zone; past that, those parked
+    longest are dropped for good. That bounds memory when exits never come.
+    A dropped thread that later wakes up is treated like any unknown thread
+    (its events are dropped until its next clone or execve).
 
 ### 3. Children move to the reaper on exit
 
@@ -80,38 +82,34 @@ purge then deleted running children whose parent had exited. This code never
 ran before because no exit events arrived. It now matches libsinsp: children
 of the exiting thread get the event's reaper tid, or no parent.
 
-### 4. The syscall set goes in the field released daemons read
+### 4. No syscall list for released daemons (reverted)
 
-Found by the stress test. Since the #157 proto sync, the plugin sends its
-syscall set only in `ZoneKernelEventStreamUpdate.source` (tag 3). Protect
-daemons up to v1.13.x read only the old top-level `enabled_syscalls` (tag 2)
-and ignore `source`, so they saw an empty set and zones used their default. On
-a 1.13.1 worker, the table grew by about 850 threads a minute with zero exit
-events. This also means mirror mode's set never reached zones on any released
-Protect.
+An earlier version of this PR hand-added the old top-level `enabled_syscalls`
+field (tag 2), which daemons up to v1.13.x read, so they would get the plugin's
+set with process exit. That worked in the 1.13.1 Xen soak below, but in a field
+test on Edera 1.13.5 / Falco 0.45.2 (AKS) rules stopped firing completely (0 of
+34). With that change reverted, 34 of 34 fired. The zone side reproduces it
+without the plugin: `protect zone kernel-events stream -e 197` (197 =
+`PPM_SC_OPENAT`) returns a burst of events, then nothing.
 
-The public proto no longer has tag 2, so it is hand-added to the generated
-control types (marked `HAND-ADDED`), and the plugin fills both fields. A test
-decodes the request the way a v1.13.x daemon does. Whoever re-syncs the protos
-must keep the field until no supported daemon needs it; the test fails to
-compile if it is dropped.
+The likely cause is in the zone. It applies a set by toggling each of about
+450 `ppm_sc` codes one by one, and each toggle makes libscap re-apply the whole
+set (`pman_enforce_sc_set`). There, the first program that fails to attach
+skips every step after it, including the sys_exit dispatcher, and the zone
+only logs `error toggling syscall`. Not yet confirmed; it needs to be fixed in
+protect before the plugin sends sets again.
 
-After the fix, on the same worker: about 8,000 process exits per 5 minutes
-under load, and the table held at 27 entries.
+So the tag 2 field is gone again, and outside mirror mode the plugin sends an
+empty set (`source` with no syscalls), which every daemon reads as "zone
+default". A test checks that a v1.13.x daemon sees no list.
 
 ## Not changed
 
-- **Mirror mode sends the wrong syscall set** ([#165](https://github.com/edera-dev/falco_plugin/issues/165), separate PR). With
-  `mirror_host_syscalls: true` (the repo's Helm example,
-  `examples/falco-helm-values.yaml`), the plugin reads Falco's
-  `interesting_syscalls_table_64bit` map as libscap `ppm_sc` codes. That map is
-  indexed by the kernel's syscall number, so the mirrored set is the wrong set,
-  usually without execve, clone or openat. Fixing it needs the syscall-number
-  to `ppm_sc` table. Change 4 makes released daemons read the set the plugin
-  sends, so sending the mirrored set alone would stop zones from reporting new
-  processes and opened files. Until #165 is fixed, mirror mode sends the default
-  set (with process exit) plus the mirrored set: the misnumbered codes only add
-  events Falco doesn't need.
+- **Mirror mode sends the wrong syscall set** ([#165](https://github.com/edera-dev/falco_plugin/issues/165)),
+  fixed separately in [#167](https://github.com/edera-dev/falco_plugin/pull/167). Mirror
+  mode still sends its set in `source` only, which released daemons ignore.
+  Newer daemons that read `source` will apply it, so the zone toggle problem in
+  change 4 needs fixing in protect first.
 - **`evt.category` and `evt.count.error.memory`** still show the zone's wrong
   string until zones send correct categories (protect fix below).
 - **Lost exit events** (ring-buffer drops) still leave entries behind. libsinsp
@@ -130,9 +128,17 @@ under load, and the table held at 27 entries.
   `PPM_SC_SCHED_PROCESS_EXIT` to the zone default, which removes the need for
   the plugin's copy (see the plan above).
 
-This plugin change does not depend on either one.
+This plugin change does not depend on either one: without #5079 the idle purge
+keeps the table bounded.
 
 ## Verification
+
+The stress test and soak below ran with the explicit set (old change 4) on
+1.13.1, where zones reported exits. The idle purge and the empty-set request
+are covered by unit tests (75 pass on x86_64: parking, restoring with parents,
+keeping leaders and parents of busy threads, off once exits arrive, off at 0,
+the parked cap, and a 30-minute no-exit run that stays bounded). They still
+need a run on 1.13.x without exits, ideally 1.13.5.
 
 - Unit tests (64 pass on arm64 and x86_64): return values with any category
   string; a replay of the captured sequence (fork child in a PID namespace,

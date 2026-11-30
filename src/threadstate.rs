@@ -18,7 +18,7 @@ use libscap_bindings::{
     },
 };
 use log::{debug, error, trace, warn};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
@@ -49,9 +49,27 @@ pub enum ProcessingError {
 
 impl std::error::Error for ProcessingError {}
 
-#[derive(Default)]
+/// How long a thread may go without events before the idle purge drops it, by default.
+/// See [`ZoneInfo::note_activity`].
+pub const DEFAULT_IDLE_THREAD_TIMEOUT_SECS: u64 = 600;
+
+/// How often (in zone time) the idle purge looks for idle threads.
+const IDLE_SWEEP_INTERVAL_NS: u64 = 60 * 1_000_000_000;
+
+/// Most idle threads a zone keeps parked (restorable) after the idle purge; past this, the
+/// threads parked longest are dropped for good.
+const MAX_PARKED_THREADS: usize = 8192;
+
 pub struct ThreadState {
     zone_info: HashMap<String, ZoneInfo>,
+    /// Idle purge timeout for new zones, in nanoseconds; 0 turns the idle purge off.
+    idle_thread_timeout_ns: u64,
+}
+
+impl Default for ThreadState {
+    fn default() -> Self {
+        Self::with_idle_thread_timeout(DEFAULT_IDLE_THREAD_TIMEOUT_SECS)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -68,6 +86,17 @@ pub struct ZoneInfo {
     dropped_fds_by_thread: HashMap<u64, u64>,
     last_proc_switch_times_by_cpuid: HashMap<u32, ExecTime>,
     boot_epoch: u64,
+    /// Idle purge (fallback cleanup for zones that never report process exits):
+    /// timeout in ns (0 = off), whether this zone has sent a process exit, zone time of each
+    /// thread's last event (or of the sweep that first saw it), and when to sweep next.
+    idle_timeout_ns: u64,
+    saw_exit_event: bool,
+    last_activity_ts: HashMap<u64, u64>,
+    next_idle_sweep_ts: u64,
+    /// Threads the idle purge took out of the table, with the zone time they were parked.
+    /// A parked thread that sends an event is put back, so a quiet but live process is not
+    /// lost. Capped at `MAX_PARKED_THREADS`.
+    parked_threads: HashMap<u64, (u64, ZoneKernelThreadInfo)>,
 }
 
 impl ZoneInfo {
@@ -2764,6 +2793,145 @@ impl ZoneInfo {
         self.dropped_fds_by_thread.insert(*tid, *fdi);
     }
 
+    /// Fallback cleanup for zones that never report process exits.
+    ///
+    /// Threads normally leave the table on their process exit event. Zones whose kernel event
+    /// set lacks process exit (the zone default up to Protect v1.13.x) never send one, so
+    /// without this the table would grow for as long as the zone runs. Until a zone sends its
+    /// first process exit, this checks at most once per `IDLE_SWEEP_INTERVAL_NS` of zone time
+    /// and parks threads that have had no events for `idle_timeout_ns` (see
+    /// `purge_idle_threads`). Once a zone has sent a process exit, exits do the cleanup and
+    /// this stops for that zone.
+    fn note_activity(&mut self, event: &ZoneKernelSyscallEvent, etype: event_codes) {
+        if matches!(
+            etype,
+            event_codes::PPME_PROCEXIT_E | event_codes::PPME_PROCEXIT_1_E
+        ) && !self.saw_exit_event
+        {
+            self.saw_exit_event = true;
+            self.last_activity_ts = HashMap::new();
+            debug!("zone reports process exits; idle thread purge off for this zone");
+        }
+        if self.idle_timeout_ns == 0 || self.saw_exit_event {
+            return;
+        }
+
+        let now = event.timestamp;
+        self.last_activity_ts.insert(event.thread_id, now);
+        if now < self.next_idle_sweep_ts {
+            return;
+        }
+        self.next_idle_sweep_ts = now.saturating_add(IDLE_SWEEP_INTERVAL_NS);
+        self.purge_idle_threads(now, event.thread_id);
+    }
+
+    /// Puts a parked thread back in the table before its event is processed, so a process
+    /// that was quiet for longer than the idle timeout keeps its context (exe, fds, parent).
+    /// If its TID was reused by a new process, the new process's clone/execve events replace
+    /// the entry as they would for any stale entry.
+    /// Its parked process leader and parents up the tree come back with it, for the
+    /// process and parent fields rules use.
+    fn unpark_thread(&mut self, tid: u64) {
+        if self.parked_threads.is_empty() || self.seen_threadsnaps.contains_key(&tid) {
+            return;
+        }
+        let mut pending = vec![tid];
+        while let Some(tid) = pending.pop() {
+            if self.seen_threadsnaps.contains_key(&tid) {
+                continue;
+            }
+            let Some((_, tinfo)) = self.parked_threads.remove(&tid) else {
+                continue;
+            };
+            debug!("idle thread purge: thread {tid} is needed again, restored");
+            pending.extend([tinfo.ptid, tinfo.pid].into_iter().flatten());
+            self.seen_threadsnaps.insert(tid, tinfo);
+        }
+    }
+
+    /// Parks threads idle for at least `idle_timeout_ns` at zone time `now`. Threads without
+    /// recorded activity start their idle time now. A thread is kept, even if idle, while
+    /// anything related is active: `current_tid`, a thread of the same process, a child, or
+    /// a child's parents up the tree. So an idle main thread with busy workers, or a shell
+    /// waiting on a busy child, stays in the table. Returns the parked thread IDs.
+    fn purge_idle_threads(&mut self, now: u64, current_tid: u64) -> Vec<u64> {
+        for tid in self.seen_threadsnaps.keys() {
+            self.last_activity_ts.entry(*tid).or_insert(now);
+        }
+        let timeout = self.idle_timeout_ns;
+        let threads = &self.seen_threadsnaps;
+
+        // Active threads, then (transitively) their parents and process leaders.
+        let mut keep: HashSet<u64> = self
+            .last_activity_ts
+            .iter()
+            .filter(|&(&tid, &last)| {
+                threads.contains_key(&tid)
+                    && (tid == current_tid || now.saturating_sub(last) < timeout)
+            })
+            .map(|(&tid, _)| tid)
+            .collect();
+        let mut pending: Vec<u64> = keep.iter().copied().collect();
+        while let Some(tid) = pending.pop() {
+            let Some(tinfo) = threads.get(&tid) else {
+                continue;
+            };
+            for related in [tinfo.ptid, tinfo.pid].into_iter().flatten() {
+                if threads.contains_key(&related) && keep.insert(related) {
+                    pending.push(related);
+                }
+            }
+        }
+        // Every thread of a process that has a kept thread.
+        let kept_pids: HashSet<u64> = keep
+            .iter()
+            .filter_map(|tid| threads.get(tid).and_then(|t| t.pid))
+            .collect();
+
+        let idle: Vec<u64> = threads
+            .iter()
+            .filter(|&(tid, tinfo)| {
+                !keep.contains(tid) && !tinfo.pid.is_some_and(|pid| kept_pids.contains(&pid))
+            })
+            .map(|(&tid, _)| tid)
+            .collect();
+        for tid in &idle {
+            if let Some(tinfo) = self.seen_threadsnaps.remove(tid) {
+                self.parked_threads.insert(*tid, (now, tinfo));
+            }
+            self.dropped_fds_by_thread.remove(tid);
+        }
+
+        // Cap the parked threads, dropping those parked longest first.
+        let excess = self.parked_threads.len().saturating_sub(MAX_PARKED_THREADS);
+        if excess > 0 {
+            let mut by_age: Vec<(u64, u64)> = self
+                .parked_threads
+                .iter()
+                .map(|(&tid, &(parked_ts, _))| (parked_ts, tid))
+                .collect();
+            by_age.sort_unstable();
+            for (_, tid) in by_age.into_iter().take(excess) {
+                self.parked_threads.remove(&tid);
+            }
+        }
+
+        let threads = &self.seen_threadsnaps;
+        self.last_activity_ts
+            .retain(|tid, _| threads.contains_key(tid));
+
+        if !idle.is_empty() {
+            debug!(
+                "idle thread purge: parked {} threads idle for {}s or more ({} in table, {} parked)",
+                idle.len(),
+                timeout / 1_000_000_000,
+                self.seen_threadsnaps.len(),
+                self.parked_threads.len()
+            );
+        }
+        idle
+    }
+
     /// This function cleans any threads previously marked as dead from the threadsnapshot.
     /// It will never purge the current event's thread, even if that thread has been marked as dead.
     /// That is because a thread's event needs to stick around for context for
@@ -3140,6 +3308,15 @@ impl ZoneInfo {
 }
 
 impl ThreadState {
+    /// A thread table whose idle purge drops threads after `secs` seconds without events,
+    /// in zones that never report process exits. 0 turns the idle purge off.
+    pub fn with_idle_thread_timeout(secs: u64) -> Self {
+        Self {
+            zone_info: HashMap::new(),
+            idle_thread_timeout_ns: secs.saturating_mul(1_000_000_000),
+        }
+    }
+
     /// Note that this (intentionally) will clear/drop the entire threadstate for the zone,
     /// and replace it with the new one, starting from scratch,
     /// if a given zone ID already has a thread snapshot.
@@ -3152,6 +3329,7 @@ impl ThreadState {
             ZoneInfo {
                 seen_threadsnaps: snap.thread_info,
                 boot_epoch: snap.zone_boot_epoch,
+                idle_timeout_ns: self.idle_thread_timeout_ns,
                 ..Default::default()
             },
         );
@@ -3202,7 +3380,8 @@ impl ThreadState {
             return Ok(());
         };
 
-        match etype {
+        zinfo.unpark_thread(event.thread_id);
+        let result = match etype {
             // Modern BPF driver only captures exit events - these enter events never arrive:
             // PPME_SYSCALL_OPEN_E | PPME_SYSCALL_CREAT_E | PPME_SYSCALL_OPENAT_E |
             // PPME_SYSCALL_OPENAT_2_E | PPME_SYSCALL_OPENAT2_E | PPME_SYSCALL_EXECVE_19_E |
@@ -3349,7 +3528,9 @@ impl ThreadState {
                 trace!("unhandled syscall: {:?}", event);
                 Ok(())
             }
-        }
+        };
+        zinfo.note_activity(event, etype);
+        result
     }
 }
 
@@ -4874,5 +5055,240 @@ mod tests {
                 info_type: Some(InfoType::Ipv4Socket(_)),
             })
         ));
+    }
+
+    // ---- idle thread purge (zones that never report process exits) ----
+
+    const SEC: u64 = 1_000_000_000;
+
+    /// An event that changes nothing in the table, from `tid` at zone time `ts`.
+    fn quiet_event(tid: u64, ts: u64) -> ZoneKernelSyscallEvent {
+        zone_event(tid, event_codes::PPME_SOCKET_SHUTDOWN_X, ts, vec![])
+    }
+
+    fn thread(tid: u64, pid: u64, ptid: u64, exe: &str) -> ZoneKernelThreadInfo {
+        let mut tinfo = create_thread_info(tid, pid);
+        tinfo.ptid = Some(ptid);
+        tinfo.exe = exe.to_string();
+        tinfo
+    }
+
+    fn zone_with(state: &mut ThreadState, threads: Vec<ZoneKernelThreadInfo>) {
+        state.init_zone_with_snap(ZoneKernelThreadSnapshotEvent {
+            zone_id: "test-zone".to_string(),
+            thread_info: threads.into_iter().map(|t| (t.tid.unwrap(), t)).collect(),
+            zone_boot_epoch: 0,
+        });
+    }
+
+    fn table_len(state: &ThreadState) -> usize {
+        state
+            .with_zoneinfo("test-zone", |z| Some(z.seen_threadsnaps.len()))
+            .unwrap()
+    }
+
+    fn parked_len(state: &ThreadState) -> usize {
+        state
+            .with_zoneinfo("test-zone", |z| Some(z.parked_threads.len()))
+            .unwrap()
+    }
+
+    /// Two unrelated processes, 100 (busy) and 200 (quiet), with a 600 s timeout.
+    fn busy_and_quiet() -> ThreadState {
+        let mut state = ThreadState::with_idle_thread_timeout(600);
+        zone_with(
+            &mut state,
+            vec![
+                thread(100, 100, 1, "/bin/busy"),
+                thread(200, 200, 1, "/bin/quiet"),
+            ],
+        );
+        state
+    }
+
+    #[test]
+    fn idle_threads_leave_the_table_without_exit_events() {
+        let mut state = busy_and_quiet();
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        // 9 minutes in: nothing has been idle for 10 minutes yet.
+        state
+            .process_event(&quiet_event(100, 9 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 200));
+        // 11 minutes in: 200 has been idle for 10+ minutes, 100 is busy.
+        state
+            .process_event(&quiet_event(100, 11 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 100));
+        assert!(!known(&state, 200));
+        assert_eq!(parked_len(&state), 1);
+    }
+
+    // A quiet but live process must not lose its context: its next event restores it.
+    #[test]
+    fn a_quiet_process_is_restored_on_its_next_event() {
+        let mut state = busy_and_quiet();
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        state
+            .process_event(&quiet_event(100, 11 * 60 * SEC))
+            .unwrap();
+        assert!(!known(&state, 200));
+
+        // 100 stays busy, so only 200 is in question.
+        state
+            .process_event(&quiet_event(100, 60 * 60 * SEC - 1))
+            .unwrap();
+        state
+            .process_event(&quiet_event(200, 60 * 60 * SEC))
+            .unwrap();
+        assert_eq!(
+            state.with_threadinfo("test-zone", &200, |t| Some(t.exe.clone())),
+            Some("/bin/quiet".to_string())
+        );
+        assert_eq!(parked_len(&state), 0);
+    }
+
+    // When a parked child wakes up, its parked parents come back too (for proc.pname etc.).
+    #[test]
+    fn restoring_a_thread_restores_its_parents() {
+        let mut state = ThreadState::with_idle_thread_timeout(600);
+        zone_with(
+            &mut state,
+            vec![
+                thread(100, 100, 1, "/bin/busy"),
+                thread(300, 300, 1, "/bin/sh"),
+                thread(301, 301, 300, "/usr/bin/sleep"),
+            ],
+        );
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        state
+            .process_event(&quiet_event(100, 11 * 60 * SEC))
+            .unwrap();
+        assert!(!known(&state, 300) && !known(&state, 301));
+
+        state
+            .process_event(&quiet_event(301, 20 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 301));
+        assert!(
+            known(&state, 300),
+            "the parent should come back with its child"
+        );
+    }
+
+    // An idle process leader with busy worker threads, and an idle shell waiting on a busy
+    // child, stay in the table: rules read them for process and parent fields.
+    #[test]
+    fn idle_leaders_and_parents_of_busy_threads_stay() {
+        let mut state = ThreadState::with_idle_thread_timeout(600);
+        zone_with(
+            &mut state,
+            vec![
+                thread(300, 300, 1, "/bin/sh"),
+                thread(301, 301, 300, "/usr/bin/make"),
+                thread(400, 400, 1, "/usr/bin/server"),
+                thread(401, 400, 400, "/usr/bin/server"),
+                thread(402, 400, 400, "/usr/bin/server"),
+            ],
+        );
+        for minute in 0..=11 {
+            state
+                .process_event(&quiet_event(301, minute * 60 * SEC))
+                .unwrap();
+            state
+                .process_event(&quiet_event(401, minute * 60 * SEC + 1))
+                .unwrap();
+        }
+        for tid in [300, 301, 400, 401, 402] {
+            assert!(known(&state, tid), "thread {tid} should stay");
+        }
+        assert_eq!(parked_len(&state), 0);
+    }
+
+    // Zones that report process exits clean up through exits; the idle purge stays off.
+    #[test]
+    fn idle_purge_is_off_once_the_zone_reports_exits() {
+        let mut state = busy_and_quiet();
+        state.process_event(&procexit_event(999, 0, SEC)).unwrap();
+        state.process_event(&quiet_event(100, 2 * SEC)).unwrap();
+        state
+            .process_event(&quiet_event(100, 60 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 200));
+        assert_eq!(parked_len(&state), 0);
+    }
+
+    #[test]
+    fn idle_timeout_zero_turns_the_purge_off() {
+        let mut state = ThreadState::with_idle_thread_timeout(0);
+        zone_with(
+            &mut state,
+            vec![
+                thread(100, 100, 1, "/bin/busy"),
+                thread(200, 200, 1, "/bin/quiet"),
+            ],
+        );
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        state
+            .process_event(&quiet_event(100, 60 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 200));
+    }
+
+    #[test]
+    fn default_idle_timeout_is_ten_minutes() {
+        let mut state = ThreadState::default();
+        zone_with(
+            &mut state,
+            vec![
+                thread(100, 100, 1, "/bin/busy"),
+                thread(200, 200, 1, "/bin/quiet"),
+            ],
+        );
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        state
+            .process_event(&quiet_event(100, 9 * 60 * SEC))
+            .unwrap();
+        assert!(known(&state, 200));
+        state
+            .process_event(&quiet_event(100, 11 * 60 * SEC))
+            .unwrap();
+        assert!(!known(&state, 200));
+    }
+
+    #[test]
+    fn parked_threads_are_capped_oldest_first() {
+        let mut state = ThreadState::with_idle_thread_timeout(600);
+        let quiet = MAX_PARKED_THREADS as u64 + 10;
+        let mut threads = vec![thread(1, 1, 0, "/sbin/init")];
+        threads.extend((1_000..1_000 + quiet).map(|tid| thread(tid, tid, 0, "/bin/quiet")));
+        zone_with(&mut state, threads);
+
+        state.process_event(&quiet_event(1, SEC)).unwrap();
+        state.process_event(&quiet_event(1, 11 * 60 * SEC)).unwrap();
+        assert_eq!(parked_len(&state), MAX_PARKED_THREADS);
+        assert_eq!(table_len(&state), 1);
+    }
+
+    // The case the purge exists for: a busy parent starts short-lived children, the zone
+    // never reports exits, and the table must not grow with every child.
+    #[test]
+    fn table_stays_bounded_with_short_lived_processes_and_no_exits() {
+        let mut state = ThreadState::with_idle_thread_timeout(600);
+        snapshot_with_parent(&mut state);
+
+        // 30 minutes, one child every second, each seen once (its fork) and never again.
+        for (second, child) in (0..30 * 60u64).zip(1_000u64..) {
+            let ts = second * SEC;
+            state
+                .process_event(&fork_child_event(child, 100, child as i64, ts))
+                .unwrap();
+            state.process_event(&quiet_event(100, ts + 1)).unwrap();
+        }
+        // Only about the last 10-11 minutes of children (plus the parent) are in the table.
+        let len = table_len(&state);
+        assert!(len <= 11 * 60 + 5, "table has {len} threads");
+        assert!(known(&state, 100), "the busy parent stays");
+        assert!(parked_len(&state) <= MAX_PARKED_THREADS);
     }
 }
