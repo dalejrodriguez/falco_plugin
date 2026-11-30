@@ -152,10 +152,18 @@ events either way. The `-e 5` result above replaces it.
 
 ## Not changed
 
-- **Mirror mode sends the wrong syscall set** ([#165](https://github.com/edera-dev/falco_plugin/issues/165)),
-  fixed separately in [#167](https://github.com/edera-dev/falco_plugin/pull/167). Mirror
-  mode still sends its set in `source` only, which released daemons ignore.
-  Newer daemons that read `source` will apply it, so the zone problems in
+- **Mirror mode sent the wrong syscall set** ([#165](https://github.com/edera-dev/falco_plugin/issues/165)):
+  it read Falco's `interesting_syscalls_table_64bit` map, which is indexed by
+  native syscall number, as `ppm_sc` codes. **Fixed in
+  [#167](https://github.com/edera-dev/falco_plugin/pull/167)**: the plugin converts
+  the numbers with libscap's own table (`g_syscall_table`, exposed as
+  `libscap_bindings::syscall_table` by
+  [libscap-bindings#120](https://github.com/edera-dev/libscap-bindings/pull/120)), the
+  same table Falco fills the map from, so it is correct on every architecture libscap
+  supports, including syscalls added after 460. The converted set is the default
+  set plus Falco's (Falco's map never holds tracepoints such as process exit).
+  While `SEND_SYSCALL_LISTS` is off (change 4) it is not sent; once it is on, it
+  goes in `source` only, which released daemons ignore, so the zone problems in
   change 4 need fixing in protect first.
 - **`evt.category` and `evt.count.error.memory`** still show the zone's wrong
   string until zones send correct categories (protect fix below).

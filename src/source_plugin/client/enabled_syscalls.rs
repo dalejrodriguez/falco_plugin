@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, anyhow};
 use aya::maps::{Array, Map, MapData};
+use libscap_bindings::syscall_table;
+use libscap_bindings::types::ppm_sc_code;
 use libscap_bindings::types::ppm_sc_code as syscall_codes;
 use log::{debug, info};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
-use strum::IntoEnumIterator;
-use syscalls::Sysno;
 
 /// Falco (running on the host) does not pin the bpf map it creates on launch containing
 /// the syscalls its filtering engine cares about.
@@ -87,7 +87,6 @@ fn find_process_by_name(name: &str) -> Result<u32> {
 }
 
 pub fn read_enabled_syscalls() -> Result<HashSet<u32>> {
-    let mut enabled = HashSet::new();
     let map = find_interesting_syscalls_map()?;
 
     // Convert Map enum to typed Array
@@ -95,15 +94,9 @@ pub fn read_enabled_syscalls() -> Result<HashSet<u32>> {
         Array::try_from(map).context("couldn't read interesting syscalls map")?;
 
     // The map is indexed by the kernel's native syscall number, not by `ppm_sc` code.
-    for native_id in 0u32..array.len() {
-        if let Ok(value) = array.get(&native_id, 0)
-            && value != 0
-        {
-            enabled.insert(native_id);
-        }
-    }
+    let enabled = enabled_native_ids((0u32..array.len()).map(|id| array.get(&id, 0).unwrap_or(0)));
 
-    let ppm_sc = native_to_ppm_sc(&enabled);
+    let ppm_sc = native_to_ppm_sc(&enabled, syscall_table::NATIVE);
     info!(
         "read {} enabled native syscalls, {} as ppm_sc codes",
         enabled.len(),
@@ -113,27 +106,29 @@ pub fn read_enabled_syscalls() -> Result<HashSet<u32>> {
     Ok(ppm_sc)
 }
 
-/// Converts native syscall numbers for this host's architecture to libscap `ppm_sc` codes.
-/// libscap names each code after the kernel syscall (`PPM_SC_<NAME>`), so match by name.
-fn native_to_ppm_sc(native: &HashSet<u32>) -> HashSet<u32> {
-    let by_name: HashMap<String, u32> = syscall_codes::iter()
-        .map(|code| (code.to_string(), code as u32))
-        .collect();
+/// The native syscall numbers marked interesting in Falco's map, given the map's values in
+/// index order (index = native syscall number, non-zero = interesting).
+fn enabled_native_ids(values: impl IntoIterator<Item = u8>) -> HashSet<u32> {
+    (0u32..)
+        .zip(values)
+        .filter(|&(_, value)| value != 0)
+        .map(|(native_id, _)| native_id)
+        .collect()
+}
 
+/// Converts native syscall numbers to libscap `ppm_sc` codes with libscap's own table
+/// (`g_syscall_table`, the one Falco fills its map from), as `scap_native_id_to_ppm_sc` does.
+/// `table` is the table for the host's architecture (`syscall_table::NATIVE`). Numbers libscap
+/// has no code for are skipped.
+fn native_to_ppm_sc(native: &HashSet<u32>, table: &[ppm_sc_code]) -> HashSet<u32> {
     native
         .iter()
         .filter_map(|&native_id| {
-            let sysno = Sysno::new(native_id as usize)?;
-            let code = by_name
-                .get(&format!("PPM_SC_{}", sysno.name().to_uppercase()))
-                .copied();
+            let code = syscall_table::lookup(table, native_id);
             if code.is_none() {
-                debug!(
-                    "no ppm_sc code for native syscall {native_id} ({})",
-                    sysno.name()
-                );
+                debug!("no ppm_sc code for native syscall {native_id}");
             }
-            code
+            code.map(|code| code as u32)
         })
         .collect()
 }
@@ -232,14 +227,12 @@ pub fn default_zone_syscalls() -> Vec<u32> {
     .collect()
 }
 
-/// The syscall set we ask zones for in mirror mode: our default set (which includes
-/// process exit; Falco's map never holds tracepoints) plus whatever was read from
-/// Falco's map, or the default set alone if the map could not be read.
+/// The syscall set we ask zones for in mirror mode: our default set plus whatever was read
+/// from Falco's map, or the default set alone if the map could not be read.
 ///
-/// The mirrored set is never sent on its own. `read_enabled_syscalls` reads Falco's map,
-/// which is indexed by native syscall number, as `ppm_sc` codes
-/// (edera-dev/falco_plugin#165), so on its own it would usually lack execve, clone and
-/// openat, and zones would stop reporting new processes and opened files.
+/// The default set is always included: Falco's map never holds tracepoints (so no process
+/// exit), and a Falco rule set that doesn't use execve, clone or openat would otherwise stop
+/// zones reporting new processes and opened files, which the thread table needs.
 pub fn mirror_mode_syscalls(mirrored: Option<HashSet<u32>>) -> Vec<u32> {
     let mut set: HashSet<u32> = default_zone_syscalls().into_iter().collect();
     set.extend(mirrored.unwrap_or_default());
@@ -252,42 +245,130 @@ pub fn mirror_mode_syscalls(mirrored: Option<HashSet<u32>>) -> Vec<u32> {
 mod tests {
     use super::*;
 
+    fn codes(list: &[ppm_sc_code]) -> HashSet<u32> {
+        list.iter().map(|code| *code as u32).collect()
+    }
+
+    // This host's own syscall numbers (from libc) map to the right codes.
     #[test]
     fn native_syscall_numbers_map_to_ppm_sc_codes() {
         let native: HashSet<u32> = [libc::SYS_openat, libc::SYS_clone3, libc::SYS_execve]
             .into_iter()
             .map(|nr| nr as u32)
             .collect();
-        let expected: HashSet<u32> = [
-            syscall_codes::PPM_SC_OPENAT,
-            syscall_codes::PPM_SC_CLONE3,
-            syscall_codes::PPM_SC_EXECVE,
-        ]
-        .into_iter()
-        .map(|code| code as u32)
-        .collect();
-        assert_eq!(native_to_ppm_sc(&native), expected);
+        assert_eq!(
+            native_to_ppm_sc(&native, syscall_table::NATIVE),
+            codes(&[
+                syscall_codes::PPM_SC_OPENAT,
+                syscall_codes::PPM_SC_CLONE3,
+                syscall_codes::PPM_SC_EXECVE,
+            ])
+        );
     }
 
-    // Every zone-default syscall this architecture has must survive the name match, so
-    // mirror mode never silently loses one of them.
+    // Same numbers, different syscalls: x86_64 and arm64 number syscalls differently, and
+    // arm64 calls 79 `newfstatat` (a name match against another crate's table got it wrong).
+    #[test]
+    fn numbering_follows_the_architecture() {
+        let native = HashSet::from([56, 79, 221, 257]);
+        assert_eq!(
+            native_to_ppm_sc(&native, &syscall_table::X86_64),
+            codes(&[
+                syscall_codes::PPM_SC_CLONE,
+                syscall_codes::PPM_SC_GETCWD,
+                syscall_codes::PPM_SC_FADVISE64,
+                syscall_codes::PPM_SC_OPENAT,
+            ])
+        );
+        assert_eq!(
+            native_to_ppm_sc(&native, &syscall_table::AARCH64),
+            codes(&[
+                syscall_codes::PPM_SC_OPENAT,
+                syscall_codes::PPM_SC_NEWFSTATAT,
+                syscall_codes::PPM_SC_EXECVE,
+                // 257 has no libscap code on arm64, so it is skipped.
+            ])
+        );
+    }
+
+    // Syscalls added after 460 (mseal, the *xattrat family, file_getattr/file_setattr) must
+    // not be dropped.
+    #[test]
+    fn newest_syscalls_are_kept() {
+        let native = HashSet::from([462, 463, 468, 469]);
+        let expected = codes(&[
+            syscall_codes::PPM_SC_MSEAL,
+            syscall_codes::PPM_SC_SETXATTRAT,
+            syscall_codes::PPM_SC_FILE_GETATTR,
+            syscall_codes::PPM_SC_FILE_SETATTR,
+        ]);
+        assert_eq!(native_to_ppm_sc(&native, &syscall_table::X86_64), expected);
+        assert_eq!(native_to_ppm_sc(&native, &syscall_table::AARCH64), expected);
+    }
+
+    // Numbers libscap has no code for (gaps, out of range) are skipped, not guessed.
+    #[test]
+    fn unknown_native_numbers_are_skipped() {
+        // 2 = open on x86_64; arm64 has no open(2), so 1024 is past every table.
+        let native = HashSet::from([2, 1024, u32::MAX]);
+        assert_eq!(
+            native_to_ppm_sc(&native, &syscall_table::X86_64),
+            codes(&[syscall_codes::PPM_SC_OPEN])
+        );
+        assert!(native_to_ppm_sc(&HashSet::from([1024]), &syscall_table::AARCH64).is_empty());
+    }
+
+    // The map's values are read by index: index = native number, non-zero = interesting.
+    #[test]
+    fn enabled_native_ids_reads_the_map_by_index() {
+        let mut values = vec![0u8; 300];
+        values[59] = 1;
+        values[257] = 1;
+        values[299] = 7; // any non-zero value counts
+        assert_eq!(enabled_native_ids(values), HashSet::from([59, 257, 299]));
+        assert!(enabled_native_ids(vec![0u8; 10]).is_empty());
+        assert!(enabled_native_ids(Vec::new()).is_empty());
+    }
+
+    // End to end on an x86_64-shaped map: Falco marks execve (59) and openat (257), and we
+    // get their codes, not 59 and 257 read as codes.
+    #[test]
+    fn falco_map_to_ppm_sc_codes() {
+        let mut values = vec![0u8; syscall_table::X86_64.len()];
+        values[59] = 1;
+        values[257] = 1;
+        let got = native_to_ppm_sc(&enabled_native_ids(values), &syscall_table::X86_64);
+        assert_eq!(
+            got,
+            codes(&[syscall_codes::PPM_SC_EXECVE, syscall_codes::PPM_SC_OPENAT])
+        );
+    }
+
+    // Every zone-default syscall survives the trip native number -> code, on both
+    // architectures, so mirror mode never silently loses one of them.
     #[test]
     fn zone_default_syscalls_round_trip_through_native_numbers() {
-        let by_code: HashMap<u32, String> = syscall_codes::iter()
-            .map(|code| (code as u32, code.to_string()))
-            .collect();
-        let mut checked = 0;
-        for code in default_zone_syscalls() {
-            let name = by_code[&code].trim_start_matches("PPM_SC_").to_lowercase();
-            let Ok(sysno) = name.parse::<Sysno>() else {
-                continue; // not a syscall on this architecture (or a tracepoint)
-            };
-            let native = HashSet::from([sysno.id() as u32]);
-            assert_eq!(native_to_ppm_sc(&native), HashSet::from([code]), "{name}");
-            checked += 1;
+        for (arch, table) in [
+            ("x86_64", &syscall_table::X86_64[..]),
+            ("aarch64", &syscall_table::AARCH64[..]),
+        ] {
+            let mut checked = 0;
+            for code in default_zone_syscalls() {
+                // Not a syscall on this architecture (e.g. open on arm64) or a tracepoint.
+                let Some(native_id) = table.iter().position(|c| *c as u32 == code) else {
+                    continue;
+                };
+                let native = HashSet::from([native_id as u32]);
+                assert_eq!(
+                    native_to_ppm_sc(&native, table),
+                    HashSet::from([code]),
+                    "{arch} {code}"
+                );
+                checked += 1;
+            }
+            // Guards against the loop quietly checking nothing.
+            assert!(checked >= 60, "{arch}: only {checked} syscalls checked");
         }
-        // Guards against the name match quietly checking nothing.
-        assert!(checked >= 60, "only {checked} syscalls checked");
     }
 
     #[test]
@@ -315,9 +396,10 @@ mod tests {
         let set: HashSet<u32> = mirror_mode_syscalls(None).into_iter().collect();
         assert_eq!(set, default);
 
-        // Native x86_64 numbers for execve, clone and openat, read as ppm_sc codes
-        // (edera-dev/falco_plugin#165): the default set must still be there.
-        let mirrored = HashSet::from([59, 56, 257]);
+        // Codes read from Falco's map (here mseal and getcwd, not in the default set) are
+        // added to the default set, never sent instead of it.
+        let mirrored = codes(&[syscall_codes::PPM_SC_MSEAL, syscall_codes::PPM_SC_GETCWD]);
+        assert!(mirrored.is_disjoint(&default));
         let set: HashSet<u32> = mirror_mode_syscalls(Some(mirrored.clone()))
             .into_iter()
             .collect();
