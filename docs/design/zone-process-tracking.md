@@ -99,9 +99,23 @@ skips every step after it, including the sys_exit dispatcher, and the zone
 only logs `error toggling syscall`. Not yet confirmed; it needs to be fixed in
 protect before the plugin sends sets again.
 
-So the tag 2 field is gone again, and outside mirror mode the plugin sends an
-empty set (`source` with no syscalls), which every daemon reads as "zone
-default". A test checks that a v1.13.x daemon sees no list.
+So the tag 2 field is gone again, and the plugin sends every zone an empty set
+(`source` with no syscalls), which every daemon reads as "zone default". A test
+checks that a v1.13.x daemon sees no list.
+
+**Stop-gap for mirror mode:** `SEND_SYSCALL_LISTS` (in
+`src/source_plugin/client/mod.rs`) is off, so mirror mode's set isn't sent
+either, not even in `source`. Released daemons ignore `source`, but a future
+daemon that reads it would hit the zone bug, and mirror-mode users would get no
+zone events with no error. Mirror mode still reads Falco's map and logs a
+warning that the set isn't applied. Turn `SEND_SYSCALL_LISTS` back on once
+supported protect versions apply a list correctly; the test
+`no_syscall_list_is_sent_while_lists_are_off` must change with it.
+
+Reproduced without the plugin on EderaON 1.13.4 KVM (kubeadm-dev w7,
+2026-11-30): a zone running `cat /etc/shadow` five times a second sent 1,088
+events in 15 s with no list, and 64 events (51 `bpf`, no openat) in the first
+0.1 s and then nothing with `-e 197`. The zone logged no error.
 
 ## Not changed
 
