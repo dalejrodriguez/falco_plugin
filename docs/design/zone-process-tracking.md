@@ -49,8 +49,9 @@ threads a minute under load on a 1.13.1 worker), and stale entries would
 mislabel reused PIDs.
 
 An earlier version of this PR asked zones for an explicit set with process exit
-(change 4, now reverted). On Protect 1.13.5 a zone given any explicit set stops
-reporting events (see change 4), so the plugin no longer sends one. Instead:
+(change 4, now reverted). On Protect 1.13.x some explicit sets leave a zone
+silent, and one stream's set changes what every reader of that zone gets (see
+change 4), so the plugin no longer sends one. Instead:
 
 - [edera-dev/protect#5079](https://github.com/edera-dev/protect/pull/5079) adds
   `PPM_SC_SCHED_PROCESS_EXIT` to the zone default set, so new zones report
@@ -88,16 +89,33 @@ An earlier version of this PR hand-added the old top-level `enabled_syscalls`
 field (tag 2), which daemons up to v1.13.x read, so they would get the plugin's
 set with process exit. That worked in the 1.13.1 Xen soak below, but in a field
 test on Edera 1.13.5 / Falco 0.45.2 (AKS) rules stopped firing completely (0 of
-34). With that change reverted, 34 of 34 fired. The zone side reproduces it
-without the plugin: `protect zone kernel-events stream -e 197` (197 =
-`PPM_SC_OPENAT`) returns a burst of events, then nothing.
+34). With that change reverted, 34 of 34 fired.
 
-The likely cause is in the zone. It applies a set by toggling each of about
+What we know about the zone side
+([protect#5151](https://github.com/edera-dev/protect/issues/5151)), from tests
+on standard Edera 1.13.5 KVM (kubeadm-dev w8, 2026-12-01):
+
+- **Some sets silence a zone.** `protect zone kernel-events stream -e 5` (just
+  `PPM_SC_OPEN`), with no other reader on the zone, returns events for about
+  1 s, then nothing while the workload keeps running. The zone recovers once
+  every stream to it has closed.
+- **Not every set does.** The plugin's own 81-code set plus process exit (the
+  old change 4) fired 121 of 121 in 20 minutes on w8, and 30 of 30 on a zone
+  that already existed when Falco started (events arrived up to 3 minutes late,
+  then caught up). Why the AKS test got 0 of 34 is still unknown.
+- **One stream's set affects every stream.** A zone has a single libscap
+  capture shared by all streams (`get_or_create_capture`), so a set sent by
+  any reader applies to all of them until the last stream disconnects. A 15 s
+  `protect … -e 197` stream stopped Falco's events from that zone for good; a
+  CLI stream with no set did not.
+
+A possible cause is in the zone. It applies a set by toggling each of about
 450 `ppm_sc` codes one by one, and each toggle makes libscap re-apply the whole
 set (`pman_enforce_sc_set`). There, the first program that fails to attach
 skips every step after it, including the sys_exit dispatcher, and the zone
-only logs `error toggling syscall`. Not yet confirmed; it needs to be fixed in
-protect before the plugin sends sets again.
+only logs `error toggling syscall`. Not yet confirmed. Because the results
+depend on the set and the capture is shared, the plugin should not send sets
+until protect applies them reliably and per stream.
 
 So the tag 2 field is gone again, and the plugin sends every zone an empty set
 (`source` with no syscalls), which every daemon reads as "zone default". A test
@@ -106,24 +124,23 @@ checks that a v1.13.x daemon sees no list.
 **Stop-gap for mirror mode:** `SEND_SYSCALL_LISTS` (in
 `src/source_plugin/client/mod.rs`) is off, so mirror mode's set isn't sent
 either, not even in `source`. Released daemons ignore `source`, but a future
-daemon that reads it would hit the zone bug, and mirror-mode users would get no
-zone events with no error. Mirror mode still reads Falco's map and logs a
+daemon that reads it could hit the zone bug, and mirror-mode users could get
+no zone events with no error. Mirror mode still reads Falco's map and logs a
 warning that the set isn't applied. Turn `SEND_SYSCALL_LISTS` back on once
 supported protect versions apply a list correctly; the test
 `no_syscall_list_is_sent_while_lists_are_off` must change with it.
 
-Reproduced without the plugin on EderaON 1.13.4 KVM (kubeadm-dev w7,
-2026-11-30): a zone running `cat /etc/shadow` five times a second sent 1,088
-events in 15 s with no list, and 64 events (51 `bpf`, no openat) in the first
-0.1 s and then nothing with `-e 197`. The zone logged no error.
+An earlier repro used `-e 197` (`PPM_SC_OPENAT`), but the test workload's
+busybox `cat` calls `open`, not `openat`, so that test could not show file
+events either way. The `-e 5` result above replaces it.
 
 ## Not changed
 
 - **Mirror mode sends the wrong syscall set** ([#165](https://github.com/edera-dev/falco_plugin/issues/165)),
   fixed separately in [#167](https://github.com/edera-dev/falco_plugin/pull/167). Mirror
   mode still sends its set in `source` only, which released daemons ignore.
-  Newer daemons that read `source` will apply it, so the zone toggle problem in
-  change 4 needs fixing in protect first.
+  Newer daemons that read `source` will apply it, so the zone problems in
+  change 4 need fixing in protect first.
 - **`evt.category` and `evt.count.error.memory`** still show the zone's wrong
   string until zones send correct categories (protect fix below).
 - **Lost exit events** (ring-buffer drops) still leave entries behind. libsinsp
@@ -151,8 +168,16 @@ The stress test and soak below ran with the explicit set (old change 4) on
 1.13.1, where zones reported exits. The idle purge and the empty-set request
 are covered by unit tests (75 pass on x86_64: parking, restoring with parents,
 keeping leaders and parents of busy threads, off once exits arrive, off at 0,
-the parked cap, and a 30-minute no-exit run that stays bounded). They still
-need a run on 1.13.x without exits, ideally 1.13.5.
+the parked cap, and a 30-minute no-exit run that stays bounded).
+
+- A/B on standard Edera 1.13.5 KVM (kubeadm-dev w8, Falco 0.45.2, 2026-12-01),
+  20 minutes per build. Workload: `cat /etc/shadow` every 10 s, 16 short-lived
+  processes a second, and a process that sleeps 900 s (past the 600 s idle
+  timeout) and then reads `/etc/shadow` once. Results:
+  - shipped 0.0.1: 0 of 121 fires, 20,677 dropped events
+  - this change: 121 of 121, no NA process fields; the quiet process matched
+    as `process=head parent=sh`, so parking and restoring work in a real zone
+  - #167 with mirror on: 121 of 121
 
 - Unit tests (64 pass on arm64 and x86_64): return values with any category
   string; a replay of the captured sequence (fork child in a PID namespace,
