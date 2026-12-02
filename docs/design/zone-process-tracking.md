@@ -61,7 +61,7 @@ change 4), so the plugin no longer sends one. Instead:
   - It only runs in a zone that has never sent a process exit. The first exit
     turns it off for that zone, and exits do the cleanup from then on.
   - Once a minute of zone time, it takes out threads with no events for
-    `idle_thread_timeout_secs` (plugin config, default 600, 0 = off).
+    `idle_thread_timeout_secs` (plugin config, default 300, 0 = off).
   - Threads are **parked, not forgotten**. A parked thread that sends an
     event is put back before the event is processed, with its exe, fds and
     parent, and so are its parked parents and process leader. A process that
@@ -70,10 +70,26 @@ change 4), so the plugin no longer sends one. Instead:
   - A thread is never parked while anything related is active: a thread of
     the same process (idle main thread, busy workers), a child (a shell
     waiting on a busy command), or any descendant.
-  - At most 8,192 threads stay parked per zone; past that, those parked
-    longest are dropped for good. That bounds memory when exits never come.
-    A dropped thread that later wakes up is treated like any unknown thread
-    (its events are dropped until its next clone or execve).
+  - **Caps:** at most 4,096 threads stay parked per zone, and 32,768 across
+    all zones. A thread entry costs about 3.5 KB, so that is about 14 MB per
+    zone and 115 MB in total. (Measured on w8: a zone at the old 8,192 cap
+    added about 28 MB to Falco, and 4 such zones added 107 MB.) Past the
+    node-wide cap, the zones with the most parked threads give up threads
+    first; a zone with few keeps them.
+  - **What a cap drops first.** In a busy zone that never reports exits, almost
+    everything parked is a short-lived process that has already exited. So a
+    cap drops **unprotected** threads first, longest parked first, and only
+    then protected ones. Protected means likely alive and worth keeping: from
+    the zone snapshot, has forked children (a shell, a supervisor), or was
+    active for at least 1 s. A quiet shell survives any amount of churn from
+    `/bin/true`-style processes.
+  - **Recovery.** If a cap has dropped threads in a zone and an event then
+    arrives from a thread the table doesn't know, the thread may be a live
+    process that was dropped. The plugin reconnects that zone's stream
+    (as it does after CPU hotplug), and the zone's fresh thread snapshot
+    brings back every live process and clears out dead ones, like libsinsp's
+    `/proc` rescans. At most once per 5 minutes of zone time per zone. The
+    triggering event itself is lost, and events during the reconnect may be.
 
 ### 3. Children move to the reaper on exit
 

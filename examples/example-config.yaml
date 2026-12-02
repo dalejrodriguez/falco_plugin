@@ -6,8 +6,8 @@ plugins:
     init_config:
       mirror_host_syscalls: false
       # In zones that never report process exits (the zone default up to Protect v1.13.x),
-      # drop threads with no events for this many seconds. 0 turns this off. Default 600.
-      # idle_thread_timeout_secs: 600
+      # drop threads with no events for this many seconds. 0 turns this off. Default 300.
+      # idle_thread_timeout_secs: 300
 load_plugins: [edera]
 stdout_output:
   enabled: true

@@ -31,14 +31,21 @@ impl ParsePlugin for EderaPlugin {
                 // we need to invalidate the threadcache and instruct the zone watcher client to disconnect
                 // from the zone and reinitialize the connection for that zone, so we get a new/fresh snapshot
                 // post-hotplug.
-                if let Some(threadstate::ProcessingError::ZoneCPUHotplug(msg)) =
-                    e.downcast_ref::<threadstate::ProcessingError>()
-                {
+                // Likewise when the idle purge dropped a thread that turns out to be alive: a
+                // fresh snapshot brings back every live process in the zone (rate-limited in
+                // ThreadState).
+                if let Some(err) = e.downcast_ref::<threadstate::ProcessingError>() {
                     let zone_id = zone_evt.zone_id.clone();
-                    warn!(
-                        "CPU hotplug event detected for zone {}: {} - reinitializing zone event stream",
-                        zone_id, msg
-                    );
+                    match err {
+                        threadstate::ProcessingError::ZoneCPUHotplug(msg) => warn!(
+                            "CPU hotplug event detected for zone {}: {} - reinitializing zone event stream",
+                            zone_id, msg
+                        ),
+                        threadstate::ProcessingError::ZoneThreadsForgotten(msg) => warn!(
+                            "zone {}: {} - reconnecting for a fresh thread snapshot",
+                            zone_id, msg
+                        ),
+                    }
                     if let Some(tx) = &self.resub_tx {
                         if let Err(send_err) = tx.try_send(zone_id.clone()) {
                             error!(
