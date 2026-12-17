@@ -1149,8 +1149,7 @@ dependencies = [
 [[package]]
 name = "libscap-bindings"
 version = "0.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4f98ceeda81c8964f43f6a6feadf4c74664f23e71096a03c4dfbf5df10aaa83"
+source = "git+https://github.com/edera-dev/libscap-bindings?rev=b424582#b4245821160efafb435b046261ce15e390280838"
 dependencies = [
  "anyhow",
  "bindgen",
