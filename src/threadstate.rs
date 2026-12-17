@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use strum_macros::Display;
 
 use crate::parsers;
@@ -55,6 +55,16 @@ pub const DEFAULT_IDLE_THREAD_TIMEOUT_SECS: u64 = 300;
 
 /// How often (in zone time) the idle purge looks for idle threads.
 const IDLE_SWEEP_INTERVAL_NS: u64 = 60 * 1_000_000_000;
+
+/// Least host time between two idle sweeps of a zone. Zone time comes from the event
+/// timestamps the zone sends, so a zone could jump it ahead on every event to force a sweep
+/// (a pass over its whole table) each time; the host's own monotonic clock bounds how often
+/// that can happen. Off in unit tests, which drive the purge with zone time alone.
+const MIN_HOST_SWEEP_INTERVAL: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(30)
+};
 
 /// A thread that was active for at least this long is protected (see [`is_protected`]).
 const PROTECTED_LIFETIME_NS: u64 = 1_000_000_000;
@@ -149,6 +159,10 @@ pub struct ZoneInfo {
     saw_exit_event: bool,
     last_activity_ts: HashMap<u64, u64>,
     next_idle_sweep_ts: u64,
+    /// Host time of the zone's last idle sweep, and the least host time between sweeps
+    /// (see [`MIN_HOST_SWEEP_INTERVAL`]).
+    last_sweep_host: Option<Instant>,
+    min_host_sweep_interval: Duration,
     /// Threads the idle purge took out of the table, with the zone time they were parked.
     /// A parked thread that sends an event is put back, so a quiet but live process is not
     /// lost. Capped at `max_parked`, and across zones by `ThreadState::max_parked_total`.
@@ -1888,6 +1902,12 @@ impl ZoneInfo {
             }
             Some(())
         });
+        // Parked (idle) children move too, so one restored later has the right parent.
+        for parked in self.parked_threads.values_mut() {
+            if parked.tinfo.ptid == Some(exiting_tid) {
+                parked.tinfo.ptid = reaper_tid;
+            }
+        }
 
         // at this point (procexit) go ahead and purge any threads previously
         // marked dead that are _not_ this thread, as a cleanup.
@@ -2885,18 +2905,26 @@ impl ZoneInfo {
         self.first_seen_ts.entry(event.thread_id).or_insert(now);
         // Exited threads leave the table without passing through here, so their activity
         // entries are cleared on each sweep, or sooner if they pile up between sweeps.
-        if now < self.next_idle_sweep_ts {
+        if now < self.next_idle_sweep_ts || !self.host_allows_sweep() {
             if self.last_activity_ts.len() > 2 * self.max_live.max(1024) {
                 self.forget_activity_of_gone_threads();
             }
             return false;
         }
         self.next_idle_sweep_ts = now.saturating_add(IDLE_SWEEP_INTERVAL_NS);
+        self.last_sweep_host = Some(Instant::now());
         if self.idle_timeout_ns == 0 || self.saw_exit_event {
             self.forget_activity_of_gone_threads();
             return false;
         }
         !self.purge_idle_threads(now, event.thread_id).is_empty()
+    }
+
+    /// Whether enough host time has passed since the zone's last idle sweep. Zone time alone
+    /// can't decide this: the zone controls its event timestamps.
+    fn host_allows_sweep(&self) -> bool {
+        self.last_sweep_host
+            .is_none_or(|last| last.elapsed() >= self.min_host_sweep_interval)
     }
 
     /// `tids` plus, transitively, the process leaders and parents of those in the table.
@@ -2983,20 +3011,36 @@ impl ZoneInfo {
     }
 
     /// Drops parked threads for good until at most `limit` remain: unprotected ones first,
-    /// then protected ones, those parked longest first within each.
+    /// then protected ones, those parked longest first within each. Threads parked together
+    /// (a sweep parks a whole process at once) go leaves first: a process leader or parent is
+    /// dropped only after the threads and children that point to it, since they read its
+    /// file descriptors and process fields.
     fn trim_parked_threads(&mut self, limit: usize) {
         let excess = self.parked_threads.len().saturating_sub(limit);
         if excess == 0 {
             return;
         }
-        let mut order: Vec<(bool, u64, u64)> = self
+        let referenced: HashSet<u64> = self
+            .parked_threads
+            .values()
+            .map(|p| &p.tinfo)
+            .chain(self.seen_threadsnaps.values())
+            .flat_map(|t| {
+                let tid = t.tid;
+                [t.pid, t.ptid]
+                    .into_iter()
+                    .flatten()
+                    .filter(move |&related| Some(related) != tid)
+            })
+            .collect();
+        let mut order: Vec<(bool, u64, bool, u64)> = self
             .parked_threads
             .iter()
-            .map(|(&tid, p)| (p.protected, p.parked_ts, tid))
+            .map(|(&tid, p)| (p.protected, p.parked_ts, referenced.contains(&tid), tid))
             .collect();
         order.sort_unstable();
         let mut dropped_protected = 0;
-        for (protected, _, tid) in order.into_iter().take(excess) {
+        for (protected, _, _, tid) in order.into_iter().take(excess) {
             self.parked_threads.remove(&tid);
             dropped_protected += usize::from(protected);
         }
@@ -3610,6 +3654,7 @@ impl ThreadState {
                 idle_timeout_ns: self.idle_thread_timeout_ns,
                 max_parked: self.max_parked_per_zone,
                 max_live: self.max_live_per_zone,
+                min_host_sweep_interval: MIN_HOST_SWEEP_INTERVAL,
                 ..Default::default()
             },
         );
@@ -5891,5 +5936,86 @@ mod tests {
         assert_eq!(state.max_live_per_zone, 16_384);
         assert_eq!(state.max_live_total, 65_536);
         assert_eq!(state.idle_thread_timeout_ns, 300 * SEC);
+    }
+
+    // A zone controls its event timestamps. Jumping them ahead must not force an idle
+    // sweep on every event: the host's own clock spaces sweeps out.
+    #[test]
+    fn forged_timestamps_cannot_force_extra_sweeps() {
+        let mut state = busy_and_quiet();
+        state
+            .zone_info
+            .get_mut("test-zone")
+            .unwrap()
+            .min_host_sweep_interval = Duration::from_secs(3600);
+        // The first event sweeps (nothing is idle yet) and starts the host interval.
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        // Zone time says hours have passed, many times over; host time says they haven't.
+        for hour in 1..=5 {
+            state
+                .process_event(&quiet_event(100, hour * 60 * 60 * SEC))
+                .unwrap();
+        }
+        assert!(
+            known(&state, 200),
+            "no second sweep within the host interval"
+        );
+        assert_eq!(parked_len(&state), 0);
+    }
+
+    // A process exit moves the exiting thread's parked children to the reaper too, so a
+    // child restored later reports the right parent.
+    #[test]
+    fn parked_children_move_to_the_reaper() {
+        let mut state = ThreadState::with_idle_thread_timeout(600);
+        zone_with(
+            &mut state,
+            vec![
+                thread(1, 1, 0, "/sbin/init"),
+                thread(100, 100, 1, "/bin/busy"),
+                thread(300, 300, 1, "/bin/sh"),
+                thread(301, 301, 300, "/usr/bin/sleep"),
+            ],
+        );
+        state.process_event(&quiet_event(100, SEC)).unwrap();
+        state
+            .process_event(&quiet_event(100, 11 * 60 * SEC))
+            .unwrap();
+        assert!(!known(&state, 300) && !known(&state, 301));
+
+        // The shell exits (it is restored for its exit event); its child is still parked.
+        state
+            .process_event(&procexit_event(300, 1, 12 * 60 * SEC))
+            .unwrap();
+        state
+            .process_event(&quiet_event(301, 13 * 60 * SEC))
+            .unwrap();
+        assert_eq!(
+            state.with_threadinfo("test-zone", &301, |t| t.ptid),
+            Some(1)
+        );
+    }
+
+    // Threads parked in the same sweep tie on parked time. A cap must then drop a
+    // process's other threads before its leader, which holds the process's file descriptors.
+    #[test]
+    fn parked_cap_drops_threads_before_their_leader_on_a_tie() {
+        let mut state = ThreadState::with_idle_thread_timeout(600).with_parked_limits(2, 100);
+        zone_with(
+            &mut state,
+            vec![
+                thread(1, 1, 0, "/sbin/init"),
+                thread(400, 400, 1, "/usr/bin/server"),
+                thread(401, 400, 400, "/usr/bin/server"),
+                thread(402, 400, 400, "/usr/bin/server"),
+            ],
+        );
+        state.process_event(&quiet_event(1, SEC)).unwrap();
+        state.process_event(&quiet_event(1, 11 * 60 * SEC)).unwrap();
+        assert_eq!(parked_len(&state), 2);
+        let leader_parked = state
+            .with_zoneinfo("test-zone", |z| Some(z.parked_threads.contains_key(&400)))
+            .unwrap();
+        assert!(leader_parked, "the leader must outlast its threads");
     }
 }

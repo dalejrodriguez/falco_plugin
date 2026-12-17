@@ -84,22 +84,6 @@ impl Drop for Client {
     }
 }
 
-/// Whether the plugin sends zones a syscall list at all. Off as a stop-gap: a zone given any
-/// explicit list stops reporting events after a short burst, with no error (reproduced on
-/// EderaON 1.13.4 KVM, and on Edera 1.13.5 in AKS; see docs/design/zone-process-tracking.md).
-/// Until protect fixes that, every zone gets an empty list and uses its own default set, in
-/// mirror mode too. Turn this back on once supported protect versions apply lists correctly.
-const SEND_SYSCALL_LISTS: bool = false;
-
-/// The syscall list actually sent to a zone for the requested one (`None` = zone default).
-fn syscalls_to_send(requested: Option<Vec<u32>>) -> Vec<u32> {
-    if SEND_SYSCALL_LISTS {
-        requested.unwrap_or_default()
-    } else {
-        Vec::new()
-    }
-}
-
 impl Client {
     pub fn new() -> Client {
         Client {
@@ -215,7 +199,7 @@ impl Client {
             //
             // By the time falco has finished plugin init and we see zones, the map we scan to get this
             // info should be there.
-            let res: Option<Vec<u32>> = enabled_syscalls::read_enabled_syscalls()
+            let res = enabled_syscalls::read_enabled_syscalls()
                 .ok()
                 .map(|syscalls| syscalls.into_iter().collect());
 
@@ -225,23 +209,8 @@ impl Client {
                     "could not read falco's enabled syscalls eBPF map, is the modern eBPF host driver enabled?"
                 )
             }
-            if let Some(mirrored) = &res
-                && !SEND_SYSCALL_LISTS
-            {
-                warn!(
-                    "mirror_host_syscalls: read {} syscalls from Falco's map but not sending them to zone {}: \
-                     zones currently stop reporting events when given a syscall list (protect zone bug), \
-                     so zones use their default set",
-                    mirrored.len(),
-                    zone_id
-                );
-            }
             res
         } else {
-            // Send no list: zones then use their own default set. Sending a list makes some
-            // zones stop reporting events (seen on Protect 1.13.5; see
-            // docs/design/zone-process-tracking.md), and zones without process exit in their
-            // default set are covered by the thread table's idle purge.
             None
         };
 
@@ -277,22 +246,6 @@ impl Client {
         Ok(())
     }
 
-    /// The request that opens a zone's kernel event stream. An empty `syscalls` asks the zone
-    /// for its default set. Daemons up to Protect v1.13.x ignore `source` and always use the
-    /// zone's default set.
-    fn syscall_stream_request(zone_id: &str, syscalls: Vec<u32>) -> MonitorZoneKernelEventRequest {
-        MonitorZoneKernelEventRequest {
-            zone_id: zone_id.to_string(),
-            request: Some(zk_req::Request::Update(ZoneKernelEventStreamUpdate {
-                source: Some(zone_kernel_event_stream_update::Source::Syscalls(
-                    ZoneKernelSyscallSource {
-                        enabled_syscalls: syscalls,
-                    },
-                )),
-            })),
-        }
-    }
-
     async fn run_syscall_stream(
         mut client: ControlServiceClient<Channel>,
         handler: mpsc::UnboundedSender<MonitorZoneKernelEventReply>,
@@ -302,7 +255,16 @@ impl Client {
         zone_exit_tx: mpsc::UnboundedSender<String>,
     ) -> Result<JoinSet<()>> {
         debug!("listening for kernel events from zone {}", zone_id);
-        let event = Self::syscall_stream_request(&zone_id, syscalls_to_send(enabled_syscalls));
+        let event = MonitorZoneKernelEventRequest {
+            zone_id: zone_id.clone(),
+            request: Some(zk_req::Request::Update(ZoneKernelEventStreamUpdate {
+                source: Some(zone_kernel_event_stream_update::Source::Syscalls(
+                    ZoneKernelSyscallSource {
+                        enabled_syscalls: enabled_syscalls.unwrap_or_default(),
+                    },
+                )),
+            })),
+        };
         let stream = Self::input_stream_kernel_events(event, cancel_rx);
 
         debug!("built stream");
@@ -395,84 +357,5 @@ impl Client {
             }
         }
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use prost::Message;
-
-    /// The update message as Protect v1.13.x daemons decode it: only the old top-level
-    /// `enabled_syscalls` field (tag 2). An empty list there means "use the zone's default".
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    struct LegacyUpdate {
-        #[prost(uint32, repeated, tag = "2")]
-        enabled_syscalls: Vec<u32>,
-    }
-
-    fn update_of(request: MonitorZoneKernelEventRequest) -> ZoneKernelEventStreamUpdate {
-        let Some(zk_req::Request::Update(update)) = request.request else {
-            panic!("expected an update request");
-        };
-        update
-    }
-
-    // Released daemons must see no list, so zones keep their default set: on Protect 1.13.5
-    // a zone given any list stops reporting events.
-    #[test]
-    fn released_daemons_see_no_syscall_list() {
-        for syscalls in [Vec::new(), vec![1, 2, 3]] {
-            let update = update_of(Client::syscall_stream_request("zone", syscalls));
-            let legacy = LegacyUpdate::decode(update.encode_to_vec().as_slice()).unwrap();
-            assert!(legacy.enabled_syscalls.is_empty());
-        }
-    }
-
-    // Newer daemons read `source`: an empty list there asks for the zone's default set, and
-    // mirror mode's list is passed through unchanged.
-    #[test]
-    fn newer_daemons_get_the_list_in_source() {
-        let update = update_of(Client::syscall_stream_request("zone", Vec::new()));
-        assert_eq!(
-            update.source,
-            Some(zone_kernel_event_stream_update::Source::Syscalls(
-                ZoneKernelSyscallSource {
-                    enabled_syscalls: Vec::new()
-                }
-            ))
-        );
-
-        let mirrored = vec![1, 2, 3];
-        let update = update_of(Client::syscall_stream_request("zone", mirrored.clone()));
-        assert_eq!(
-            update.source,
-            Some(zone_kernel_event_stream_update::Source::Syscalls(
-                ZoneKernelSyscallSource {
-                    enabled_syscalls: mirrored
-                }
-            ))
-        );
-    }
-
-    // Stop-gap: no list reaches a zone, not even mirror mode's, while SEND_SYSCALL_LISTS is off.
-    #[test]
-    fn no_syscall_list_is_sent_while_lists_are_off() {
-        let mirrored = vec![1, 2, 3];
-        for requested in [None, Some(Vec::new()), Some(mirrored)] {
-            let sent = syscalls_to_send(requested);
-            assert!(sent.is_empty());
-            let update = update_of(Client::syscall_stream_request("zone", sent));
-            let legacy = LegacyUpdate::decode(update.encode_to_vec().as_slice()).unwrap();
-            assert!(legacy.enabled_syscalls.is_empty());
-            assert_eq!(
-                update.source,
-                Some(zone_kernel_event_stream_update::Source::Syscalls(
-                    ZoneKernelSyscallSource {
-                        enabled_syscalls: Vec::new()
-                    }
-                ))
-            );
-        }
     }
 }

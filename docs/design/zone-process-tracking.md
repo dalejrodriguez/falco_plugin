@@ -128,7 +128,7 @@ purge then deleted running children whose parent had exited. This code never
 ran before because no exit events arrived. It now matches libsinsp: children
 of the exiting thread get the event's reaper tid, or no parent.
 
-### 4. No syscall list for released daemons (reverted)
+### 4. The old syscall-list field (reverted)
 
 An earlier version of this PR hand-added the old top-level `enabled_syscalls`
 field (tag 2), which daemons up to v1.13.x read, so they would get the plugin's
@@ -162,18 +162,12 @@ only logs `error toggling syscall`. Not yet confirmed. Because the results
 depend on the set and the capture is shared, the plugin should not send sets
 until protect applies them reliably and per stream.
 
-So the tag 2 field is gone again, and the plugin sends every zone an empty set
-(`source` with no syscalls), which every daemon reads as "zone default". A test
-checks that a v1.13.x daemon sees no list.
-
-**Stop-gap for mirror mode:** `SEND_SYSCALL_LISTS` (in
-`src/source_plugin/client/mod.rs`) is off, so mirror mode's set isn't sent
-either, not even in `source`. Released daemons ignore `source`, but a future
-daemon that reads it could hit the zone bug, and mirror-mode users could get
-no zone events with no error. Mirror mode still reads Falco's map and logs a
-warning that the set isn't applied. Turn `SEND_SYSCALL_LISTS` back on once
-supported protect versions apply a list correctly; the test
-`no_syscall_list_is_sent_while_lists_are_off` must change with it.
+So the tag 2 field is gone again. The plugin ships in lockstep with protect
+releases, so it carries no handling for older daemons: the request is the same
+as on main. By default it sends no list (the zone default). Mirror mode
+(`mirror_host_syscalls`, opt-in) sends Falco's set in `source`, so until
+protect#5151 is fixed in the release it ships with, mirror mode can hit the
+zone problems above.
 
 An earlier repro used `-e 197` (`PPM_SC_OPENAT`), but the test workload's
 busybox `cat` calls `open`, not `openat`, so that test could not show file
@@ -182,10 +176,8 @@ events either way. The `-e 5` result above replaces it.
 ## Not changed
 
 - **Mirror mode sends the wrong syscall set** ([#165](https://github.com/edera-dev/falco_plugin/issues/165)),
-  fixed separately in [#167](https://github.com/edera-dev/falco_plugin/pull/167). Mirror
-  mode still sends its set in `source` only, which released daemons ignore.
-  Newer daemons that read `source` will apply it, so the zone problems in
-  change 4 need fixing in protect first.
+  fixed separately in [#167](https://github.com/edera-dev/falco_plugin/pull/167). The
+  zone problems in change 4 affect mirror mode until protect fixes them.
 - **`evt.category` and `evt.count.error.memory`** still show the zone's wrong
   string until zones send correct categories (protect fix below).
 - **Lost exit events** (ring-buffer drops) still leave entries behind. libsinsp
@@ -202,7 +194,7 @@ events either way. The `-e 5` result above replaces it.
 - [edera-dev/protect#5079](https://github.com/edera-dev/protect/pull/5079),
   `fix(zone): include process exit in the default syscall set`, adds
   `PPM_SC_SCHED_PROCESS_EXIT` to the zone default. The plugin keeps no copy of
-  the zone's default set; it sends zones no list (see change 4).
+  the zone's default set; by default it sends zones no list (see change 4).
 
 This plugin change does not depend on either one: without #5079 the idle purge
 keeps the table bounded.
@@ -210,8 +202,7 @@ keeps the table bounded.
 ## Verification
 
 The stress test and soak below ran with the explicit set (old change 4) on
-1.13.1, where zones reported exits. The idle purge and the empty-set request
-are covered by unit tests (75 pass on x86_64: parking, restoring with parents,
+1.13.1, where zones reported exits. The idle purge is covered by unit tests (75 pass on x86_64: parking, restoring with parents,
 keeping leaders and parents of busy threads, off once exits arrive, off at 0,
 the parked cap, and a 30-minute no-exit run that stays bounded).
 
